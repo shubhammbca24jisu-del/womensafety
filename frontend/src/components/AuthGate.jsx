@@ -15,13 +15,16 @@ import { apiRequest } from '../lib/api';
 export default function AuthGate({
   initialMode = 'register',
   sessionGate,
+  gateError = '',
   firebaseUser,
   onRefreshGate,
+  onSignOut,
   onBack,
   onEnterDemo,
   onToast,
 }) {
   const [mode, setMode] = useState(initialMode); // 'register' | 'login'
+  const [accountTier, setAccountTier] = useState('permanent'); // 'permanent' | 'trial_14d'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [screeningHint, setScreeningHint] = useState(null);
@@ -81,14 +84,26 @@ export default function AuthGate({
           return;
         }
         localStorage.setItem('ws_pending_signup', email.trim().toLowerCase());
+        if (accountTier === 'trial_14d') {
+          localStorage.setItem('ws_pending_account_tier', 'trial_14d');
+        } else {
+          localStorage.removeItem('ws_pending_account_tier');
+        }
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
         await sendEmailVerification(cred.user).catch(() => {});
-        onToast('Account created. Please complete verification.', 'success');
+        onToast(
+          accountTier === 'trial_14d'
+            ? '14-day trial account created. Please complete verification.'
+            : 'Account created. Please complete verification.',
+          'success'
+        );
       } else {
+        localStorage.removeItem('ws_pending_account_tier');
         await signInWithEmailAndPassword(auth, email.trim(), password);
       }
       await onRefreshGate();
     } catch (err) {
+      localStorage.removeItem('ws_pending_account_tier');
       setError(err.message || 'Authentication failed.');
     } finally {
       setLoading(false);
@@ -103,10 +118,16 @@ export default function AuthGate({
     }
     setLoading(true);
     try {
+      if (mode === 'register' && accountTier === 'trial_14d') {
+        localStorage.setItem('ws_pending_account_tier', 'trial_14d');
+      } else {
+        localStorage.removeItem('ws_pending_account_tier');
+      }
       const provider = new GoogleAuthProvider();
       await signInWithPopup(auth, provider);
       await onRefreshGate();
     } catch (err) {
+      localStorage.removeItem('ws_pending_account_tier');
       setError(err.message || 'Google sign-in failed.');
     } finally {
       setLoading(false);
@@ -222,6 +243,32 @@ export default function AuthGate({
           </button>
           <BrandMark compact />
         </div>
+
+        {/* Unavailable / Expired / Suspended Account */}
+        {firebaseUser && !sessionGate && gateError && (
+          <Card className="space-y-4">
+            <div className="flex items-center gap-2 text-[var(--negative)]">
+              <ShieldAlert size={20} strokeWidth={1.5} />
+              <h1 className="text-[18px] font-semibold">Account Unavailable</h1>
+            </div>
+            <p className="text-[13px] text-[var(--text-secondary)]">{gateError}</p>
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="touch-target w-full rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-raised)] px-4 py-2.5 text-[14px] font-semibold"
+            >
+              Sign Out
+            </button>
+          </Card>
+        )}
+
+        {/* Trial Status Banner during onboarding */}
+        {firebaseUser && sessionGate?.account_tier === 'trial_14d' && accountStatus === 'active' && (
+          <div className="rounded-[12px] border border-[var(--warning)]/35 bg-[var(--warning-soft)] px-4 py-3 text-[12px] text-[var(--text-primary)]">
+            <strong>14-Day Trial Account:</strong>{' '}
+            {sessionGate.trial_days_remaining ?? 14} day(s) remaining. You can upgrade to a full account anytime from Dashboard Settings.
+          </div>
+        )}
 
         {/* Account pending deletion recovery */}
         {firebaseUser && accountStatus === 'pending_deletion' && (
@@ -520,6 +567,40 @@ export default function AuthGate({
                 minLength={8}
                 required
               />
+
+              {mode === 'register' && (
+                <div className="space-y-1.5">
+                  <span className="block text-[13px] font-medium text-[var(--text-primary)]">
+                    Account Duration
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAccountTier('permanent')}
+                      className={`touch-target rounded-[10px] border px-3 py-2 text-left text-[12px] ${
+                        accountTier === 'permanent'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-strong)] bg-[var(--bg-raised)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <span className="block font-semibold">Full Account</span>
+                      <span className="block text-[11px] opacity-80">Permanent access</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAccountTier('trial_14d')}
+                      className={`touch-target rounded-[10px] border px-3 py-2 text-left text-[12px] ${
+                        accountTier === 'trial_14d'
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-[var(--border-strong)] bg-[var(--bg-raised)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      <span className="block font-semibold">14-Day Trial</span>
+                      <span className="block text-[11px] opacity-80">Auto-expires &amp; scrubs</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {error && <p role="alert" className="text-[13px] text-[var(--negative)]">{error}</p>}
 

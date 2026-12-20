@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -13,6 +14,9 @@ from typing import Any, Deque, Dict, Optional, Tuple
 
 import httpx
 import jwt
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.hashes import SHA1
+from cryptography.hazmat.primitives.twofactor.totp import TOTP
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -191,6 +195,119 @@ def hash_token(raw_token: str) -> str:
 
 def generate_otp_code() -> str:
     return f"{secrets.randbelow(1_000_000):06d}"
+
+
+# --- Salted Passkey Hashing (PBKDF2-HMAC-SHA256) ---
+
+PBKDF2_DEFAULT_ITERATIONS = 600_000
+
+
+def hash_admin_passkey(passkey: str, iterations: int = PBKDF2_DEFAULT_ITERATIONS) -> str:
+    """Hash an admin passkey using PBKDF2-HMAC-SHA256 with a random 128-bit salt."""
+    if not passkey or len(passkey) < 6:
+        raise ValueError("Passkey must be at least 6 characters.")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", passkey.encode("utf-8"), salt, iterations)
+    salt_b64 = base64.urlsafe_b64encode(salt).decode("ascii")
+    digest_b64 = base64.urlsafe_b64encode(digest).decode("ascii")
+    return f"pbkdf2_sha256${iterations}${salt_b64}${digest_b64}"
+
+
+def verify_admin_passkey(passkey: str, stored_hash: str) -> bool:
+    """Verify a passkey against a stored PBKDF2-HMAC-SHA256 hash in constant time."""
+    if not passkey or not stored_hash:
+        return False
+    parts = stored_hash.strip().split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        iterations = int(parts[1])
+        if iterations < 100_000:
+            return False
+        salt = base64.urlsafe_b64decode(parts[2].encode("ascii"))
+        expected = base64.urlsafe_b64decode(parts[3].encode("ascii"))
+        if len(salt) < 16 or len(expected) < 32:
+            return False
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256", passkey.encode("utf-8"), salt, iterations, dklen=len(expected)
+        )
+        return hmac.compare_digest(candidate, expected)
+    except Exception:
+        return False
+
+
+# --- AES-256-GCM Secret Protection & RFC 6238 TOTP ---
+
+def _derive_aes_key(secret: str) -> bytes:
+    return hashlib.sha256(b"ws-admin-totp-key:" + secret.encode("utf-8")).digest()
+
+
+def encrypt_admin_secret(plaintext: str, secret: str) -> str:
+    nonce = secrets.token_bytes(12)
+    ct = AESGCM(_derive_aes_key(secret)).encrypt(nonce, plaintext.encode("utf-8"), None)
+    return base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+
+def decrypt_admin_secret(ciphertext: str, secret: str) -> Optional[str]:
+    if not ciphertext:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(ciphertext.encode("ascii"))
+        if len(raw) <= 12:
+            return None
+        pt = AESGCM(_derive_aes_key(secret)).decrypt(raw[:12], raw[12:], None)
+        return pt.decode("utf-8")
+    except Exception:
+        return None
+
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 TOTP secret without padding."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _decode_base32_secret(secret_b32: str) -> bytes:
+    cleaned = secret_b32.strip().replace(" ", "").upper()
+    pad_len = (8 - len(cleaned) % 8) % 8
+    raw = base64.b32decode(cleaned + ("=" * pad_len), casefold=True)
+    if len(raw) < 16:
+        raise ValueError("TOTP secret must be at least 128 bits.")
+    return raw
+
+
+def get_totp_provisioning_uri(secret_b32: str, account_name: str, issuer: str) -> str:
+    key = _decode_base32_secret(secret_b32)
+    return TOTP(key, 6, SHA1(), 30).get_provisioning_uri(
+        account_name=account_name, issuer=issuer
+    )
+
+
+def verify_totp_code(
+    secret_b32: str,
+    code: str,
+    last_used_step: int = 0,
+    now_ts: Optional[int] = None,
+) -> Optional[int]:
+    """Verify a 6-digit TOTP code with ±1 time step skew and replay protection."""
+    cleaned_code = (code or "").strip()
+    if len(cleaned_code) != 6 or not cleaned_code.isdigit():
+        return None
+    try:
+        key = _decode_base32_secret(secret_b32)
+        totp = TOTP(key, 6, SHA1(), 30)
+    except Exception:
+        return None
+
+    ts = int(time.time()) if now_ts is None else int(now_ts)
+    current_step = ts // 30
+    matched_step: Optional[int] = None
+    for step in (current_step - 1, current_step, current_step + 1):
+        if step <= last_used_step:
+            continue
+        expected = totp.generate(step * 30).decode("ascii")
+        if hmac.compare_digest(cleaned_code, expected):
+            matched_step = step
+    return matched_step
 
 
 # --- Firebase ID Token Verification (Fail Closed) ---

@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from config import settings
+from routes_auth import enforce_account_lifecycle
 from security import enforce_rate_limit, get_current_user, hash_token
 from storage import store, utc_now_iso
 
@@ -29,11 +30,16 @@ IMMEDIATE_DANGER_PATTERNS = re.compile(
 
 
 def _require_verified_active_account(uid: str) -> Dict[str, Any]:
-    account = store.get_one("ws_accounts", {"uid": uid})
+    account = enforce_account_lifecycle(uid, store.get_one("ws_accounts", {"uid": uid}))
     if not account:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account initialization required.",
+        )
+    if account.get("account_status") == "expired":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your 14-day trial account has expired and its personal data has been scrubbed.",
         )
     if account.get("account_status") != "active":
         raise HTTPException(

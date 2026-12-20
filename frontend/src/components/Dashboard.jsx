@@ -142,6 +142,7 @@ export default function Dashboard({
   });
   const [deletePhrase, setDeletePhrase] = useState('');
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [upgradeLoading, setUpgradeLoading] = useState(false);
 
   const account = isDemo
     ? {
@@ -572,6 +573,28 @@ export default function Dashboard({
     }
   };
 
+  const handleUpgradeTrialAccount = async () => {
+    if (isDemo) return;
+    setUpgradeLoading(true);
+    try {
+      const token = await getToken();
+      await apiRequest('/api/auth/account/upgrade', {
+        method: 'POST',
+        token,
+      });
+      onToast('Account upgraded to a permanent full account.', 'success');
+      await onRefreshGate();
+    } catch (err) {
+      onToast(err.message, 'error');
+    } finally {
+      setUpgradeLoading(false);
+    }
+  };
+
+  const isTrialAccount = !isDemo && sessionGate?.account_tier === 'trial_14d';
+  const trialDaysLeft = sessionGate?.trial_days_remaining;
+  const trialExpiresAt = sessionGate?.trial_expires_at || account?.trial_expires_at;
+
   const activeJourney = journeys.find((j) => j.status === 'active' || j.status === 'check_in_due');
 
   return (
@@ -678,6 +701,31 @@ export default function Dashboard({
 
         {/* Workspace Content */}
         <main key={activeTab} className="ws-panel-enter min-w-0 space-y-5 lg:col-span-9 xl:col-span-10">
+          {isTrialAccount && (
+            <Card className="flex flex-wrap items-center justify-between gap-3 border-[var(--warning)]/35 bg-[var(--warning-soft)]">
+              <div className="space-y-0.5 text-[13px]">
+                <p className="font-semibold text-[var(--text-primary)]">
+                  14-Day Trial Account · {trialDaysLeft ?? 14} day(s) remaining
+                </p>
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  Expires and scrubs personal data on{' '}
+                  <span className="font-mono">
+                    {trialExpiresAt ? new Date(trialExpiresAt).toLocaleDateString() : 'day 14'}
+                  </span>{' '}
+                  unless upgraded.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleUpgradeTrialAccount}
+                disabled={upgradeLoading}
+                className="touch-target rounded-[10px] bg-[var(--accent)] px-4 py-2 text-[13px] font-semibold text-[var(--accent-fg)]"
+              >
+                {upgradeLoading ? 'Upgrading...' : 'Upgrade to Full Account'}
+              </button>
+            </Card>
+          )}
+
           {activeTab === 'overview' && (
             <>
               {/* 1. Current Safety Status + 2. Large SOS Emergency Button */}
