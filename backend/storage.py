@@ -120,6 +120,8 @@ class DataStore:
             "ws_reports": [],
             "ws_support_services": [dict(item) for item in VERIFIED_SUPPORT_SERVICES],
             "ws_admin_audit_logs": [],
+            "ws_admin_credentials": [],
+            "ws_admin_sessions": [],
         }
 
     @property
@@ -161,9 +163,11 @@ class DataStore:
 
     def insert(self, table: str, record: Dict[str, Any]) -> Dict[str, Any]:
         payload = dict(record)
-        if "id" not in payload and table not in ("ws_accounts", "ws_safety_preferences"):
+        no_uuid_tables = ("ws_accounts", "ws_safety_preferences", "ws_admin_credentials", "ws_admin_sessions")
+        no_created_tables = ("ws_safety_preferences", "ws_admin_credentials")
+        if "id" not in payload and table not in no_uuid_tables:
             payload["id"] = str(uuid.uuid4())
-        if "created_at" not in payload and table != "ws_safety_preferences":
+        if "created_at" not in payload and table not in no_created_tables:
             payload["created_at"] = utc_now_iso()
 
         if self._client is not None:

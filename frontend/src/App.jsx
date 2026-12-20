@@ -20,6 +20,7 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState(null);
   const [authReady, setAuthReady] = useState(!isFirebaseConfigured);
   const [sessionGate, setSessionGate] = useState(null);
+  const [gateError, setGateError] = useState('');
   const [toasts, setToasts] = useState([]);
 
   // Persist theme under ws_theme
@@ -44,15 +45,22 @@ export default function App() {
     const u = userOverride || firebaseUser;
     if (!u) {
       setSessionGate(null);
+      setGateError('');
       return;
     }
     try {
       const token = await u.getIdToken(true);
+      const pendingTier = localStorage.getItem('ws_pending_account_tier');
       const gate = await apiRequest('/api/auth/session/init', {
         method: 'POST',
         token,
+        body: pendingTier === 'trial_14d' ? { account_tier: 'trial_14d' } : undefined,
       });
+      if (pendingTier) {
+        localStorage.removeItem('ws_pending_account_tier');
+      }
       setSessionGate(gate);
+      setGateError('');
       cacheProfileMetadata(u.uid, gate.account);
       if (gate.gate_passed) {
         setView((prev) => (prev === 'stealth_admin' ? prev : 'dashboard'));
@@ -60,8 +68,11 @@ export default function App() {
         setView((prev) => (prev === 'stealth_admin' ? prev : 'auth'));
       }
     } catch (err) {
+      localStorage.removeItem('ws_pending_account_tier');
+      setSessionGate(null);
+      setGateError(err.message);
       addToast(err.message, 'error');
-      setView('auth');
+      setView((prev) => (prev === 'stealth_admin' ? prev : 'auth'));
     }
   }, [firebaseUser, addToast]);
 
@@ -148,7 +159,9 @@ export default function App() {
           initialMode={authMode}
           firebaseUser={firebaseUser}
           sessionGate={sessionGate}
+          gateError={gateError}
           onRefreshGate={() => refreshGate()}
+          onSignOut={handleSignOut}
           onBack={() => setView('landing')}
           onEnterDemo={handleEnterDemo}
           onToast={addToast}

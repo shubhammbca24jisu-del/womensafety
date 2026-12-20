@@ -31,7 +31,9 @@ class Settings:
     otp_hmac_secret: str = os.getenv("OTP_HMAC_SECRET") or secrets.token_hex(32)
     otp_hmac_previous_secret: str = os.getenv("OTP_HMAC_PREVIOUS_SECRET", "")
     admin_session_secret: str = os.getenv("ADMIN_SESSION_SECRET") or secrets.token_hex(32)
-    admin_passkey: str = os.getenv("ADMIN_PASSKEY", "")
+    admin_passkey_hash: str = os.getenv("ADMIN_PASSKEY_HASH", "").strip()
+    admin_totp_secret: str = os.getenv("ADMIN_TOTP_SECRET", "").strip().replace(" ", "").upper()
+    admin_totp_issuer: str = os.getenv("ADMIN_TOTP_ISSUER", "WomenSafe AI")
     admin_allowed_uids: List[str] = field(
         default_factory=lambda: _split_csv(os.getenv("ADMIN_ALLOWED_UIDS", ""))
     )
@@ -74,7 +76,7 @@ class Settings:
 
     @property
     def admin_configured(self) -> bool:
-        return bool(self.admin_passkey and len(self.admin_allowed_uids) > 0)
+        return bool(self.admin_passkey_hash and len(self.admin_allowed_uids) > 0)
 
     @property
     def sms_configured(self) -> bool:

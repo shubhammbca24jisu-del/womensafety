@@ -12,7 +12,7 @@ from email.message import EmailMessage
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from config import settings
@@ -31,6 +31,11 @@ logger = logging.getLogger("womensafe.auth")
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 OTP_EXPIRY_SECONDS = 600  # 10 minutes
+TRIAL_ACCOUNT_DAYS = 14
+
+
+class SessionInitRequest(BaseModel):
+    account_tier: str = Field(default="permanent", pattern=r"^(permanent|trial_14d)$")
 
 
 class EmailScreenRequest(BaseModel):
@@ -123,24 +128,54 @@ def _compute_profile_complete(account: Dict[str, Any], uid: str) -> bool:
     return len(contacts) > 0
 
 
-def _purge_expired_deletions(uid: str, account: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    if not account or account.get("account_status") != "pending_deletion":
-        return account
-    scheduled = account.get("deletion_scheduled_for")
-    if not scheduled:
-        return account
+def _compute_trial_days_remaining(account: Dict[str, Any]) -> Optional[int]:
+    if account.get("account_tier") != "trial_14d":
+        return None
+    trial_exp = account.get("trial_expires_at")
+    if not trial_exp:
+        return None
     try:
-        dt = datetime.fromisoformat(scheduled.replace("Z", "+00:00"))
-        if datetime.now(timezone.utc) >= dt:
-            _scrub_account_data(uid)
-            return store.get_one("ws_accounts", {"uid": uid})
+        dt = datetime.fromisoformat(trial_exp.replace("Z", "+00:00"))
+        seconds_left = max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+        return (int(seconds_left) + 86399) // 86400 if seconds_left > 0 else 0
     except Exception:
-        pass
+        return None
+
+
+def enforce_account_lifecycle(uid: str, account: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Enforce 14-day deletion purges and 14-day trial expirations, scrubbing PII on expiry."""
+    if not account:
+        return None
+    now = datetime.now(timezone.utc)
+    status_val = account.get("account_status")
+
+    if status_val == "pending_deletion":
+        scheduled = account.get("deletion_scheduled_for")
+        if scheduled:
+            try:
+                dt = datetime.fromisoformat(scheduled.replace("Z", "+00:00"))
+                if now >= dt:
+                    _scrub_account_data(uid, final_status="purged")
+                    return store.get_one("ws_accounts", {"uid": uid})
+            except Exception:
+                pass
+
+    if account.get("account_tier") == "trial_14d" and status_val not in ("purged", "expired"):
+        trial_exp = account.get("trial_expires_at")
+        if trial_exp:
+            try:
+                dt = datetime.fromisoformat(trial_exp.replace("Z", "+00:00"))
+                if now >= dt:
+                    _scrub_account_data(uid, final_status="expired")
+                    return store.get_one("ws_accounts", {"uid": uid})
+            except Exception:
+                pass
+
     return account
 
 
-def _scrub_account_data(uid: str) -> None:
-    """Scrub PII and revoke all active sessions/tokens upon purge."""
+def _scrub_account_data(uid: str, final_status: str = "purged") -> None:
+    """Scrub PII and revoke all active sessions/tokens upon purge or trial expiration."""
     store.update(
         "ws_location_sessions",
         {"uid": uid},
@@ -154,7 +189,7 @@ def _scrub_account_data(uid: str) -> None:
         "ws_accounts",
         {"uid": uid},
         {
-            "email": f"purged-{hashlib.sha256(uid.encode()).hexdigest()[:12]}@purged.invalid",
+            "email": f"{final_status}-{hashlib.sha256(uid.encode()).hexdigest()[:12]}@purged.invalid",
             "phone": None,
             "full_name": None,
             "date_of_birth": None,
@@ -162,7 +197,7 @@ def _scrub_account_data(uid: str) -> None:
             "blood_group": None,
             "emergency_notes": None,
             "accessibility_needs": None,
-            "account_status": "purged",
+            "account_status": final_status,
             "profile_completed": False,
             "updated_at": utc_now_iso(),
         },
@@ -282,6 +317,7 @@ async def api_verify_otp(
 @router.post("/session/init")
 async def api_session_init(
     request: Request,
+    body: Optional[SessionInitRequest] = Body(default=None),
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Initialize user session, enforce Access Gate, and synchronize Firebase claims."""
@@ -293,9 +329,16 @@ async def api_session_init(
     phone = user.get("phone_number")
 
     account = store.get_one("ws_accounts", {"uid": uid})
-    account = _purge_expired_deletions(uid, account)
+    account = enforce_account_lifecycle(uid, account)
 
     if not account:
+        tier = body.account_tier if body else "permanent"
+        now = datetime.now(timezone.utc)
+        trial_expires_at = (
+            (now + timedelta(days=TRIAL_ACCOUNT_DAYS)).isoformat()
+            if tier == "trial_14d"
+            else None
+        )
         account = store.insert(
             "ws_accounts",
             {
@@ -306,6 +349,9 @@ async def api_session_init(
                 "phone_verified": bool(phone),
                 "full_name": user.get("name"),
                 "preferred_language": "en",
+                "account_tier": tier,
+                "trial_expires_at": trial_expires_at,
+                "upgraded_at": None,
                 "account_status": "active",
                 "profile_completed": False,
                 "updated_at": utc_now_iso(),
@@ -317,6 +363,22 @@ async def api_session_init(
             on_conflict="uid",
         )
     else:
+        status_val = account.get("account_status", "active")
+        if status_val == "purged":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This account has been permanently purged.",
+            )
+        if status_val == "expired":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your 14-day trial account has expired and its personal data has been scrubbed.",
+            )
+        if status_val == "suspended":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account is suspended. Administrator review is required.",
+            )
         patch: Dict[str, Any] = {}
         if provider_email_verified and not account.get("email_verified"):
             patch["email_verified"] = True
@@ -328,16 +390,6 @@ async def api_session_init(
             account = store.update("ws_accounts", {"uid": uid}, patch)[0]
 
     status_val = account.get("account_status", "active")
-    if status_val == "purged":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="This account has been permanently purged.",
-        )
-    if status_val == "suspended":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is suspended. Administrator review is required.",
-        )
 
     profile_complete = _compute_profile_complete(account, uid)
     if profile_complete != account.get("profile_completed"):
@@ -356,6 +408,9 @@ async def api_session_init(
     return {
         "uid": uid,
         "account_status": status_val,
+        "account_tier": account.get("account_tier", "permanent"),
+        "trial_expires_at": account.get("trial_expires_at"),
+        "trial_days_remaining": _compute_trial_days_remaining(account),
         "email_verified": bool(account.get("email_verified")),
         "phone_verified": bool(account.get("phone_verified")),
         "profile_completed": profile_complete,
@@ -373,8 +428,8 @@ async def api_update_profile(
     uid = user["uid"]
     enforce_rate_limit(request, "profile_update", limit=20, window_seconds=60, user_id=uid)
 
-    account = store.get_one("ws_accounts", {"uid": uid})
-    if not account or account.get("account_status") in ("suspended", "purged"):
+    account = enforce_account_lifecycle(uid, store.get_one("ws_accounts", {"uid": uid}))
+    if not account or account.get("account_status") in ("suspended", "purged", "expired"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account unavailable.")
 
     if body.emergency_contact_name and body.emergency_contact_phone:
@@ -419,6 +474,62 @@ async def api_update_profile(
     return {"account": updated, "profile_completed": profile_complete}
 
 
+@router.post("/account/upgrade")
+async def api_upgrade_trial_account(
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    uid = user["uid"]
+    enforce_rate_limit(request, "account_upgrade", limit=10, window_seconds=300, user_id=uid)
+    account = enforce_account_lifecycle(uid, store.get_one("ws_accounts", {"uid": uid}))
+    if not account:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account initialization required.",
+        )
+    status_val = account.get("account_status", "active")
+    if status_val == "expired":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your 14-day trial account has expired and cannot be upgraded.",
+        )
+    if status_val != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only active accounts can be upgraded.",
+        )
+    if not account.get("email_verified"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Verify your email address before upgrading to a full account.",
+        )
+    if account.get("account_tier") != "trial_14d":
+        return {
+            "account_tier": "permanent",
+            "upgraded": False,
+            "already_permanent": True,
+            "account": account,
+        }
+
+    now_iso = utc_now_iso()
+    updated = store.update(
+        "ws_accounts",
+        {"uid": uid},
+        {
+            "account_tier": "permanent",
+            "trial_expires_at": None,
+            "upgraded_at": now_iso,
+            "updated_at": now_iso,
+        },
+    )[0]
+    return {
+        "account_tier": "permanent",
+        "upgraded": True,
+        "already_permanent": False,
+        "account": updated,
+    }
+
+
 @router.post("/account/delete-request")
 async def api_request_deletion(
     request: Request,
@@ -427,6 +538,9 @@ async def api_request_deletion(
 ):
     uid = user["uid"]
     enforce_rate_limit(request, "account_delete", limit=5, window_seconds=300, user_id=uid)
+    account = enforce_account_lifecycle(uid, store.get_one("ws_accounts", {"uid": uid}))
+    if not account or account.get("account_status") in ("suspended", "purged", "expired"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account unavailable.")
     if body.confirm_phrase.strip().upper() != "DELETE MY ACCOUNT":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -466,7 +580,7 @@ async def api_recover_account(
     uid = user["uid"]
     enforce_rate_limit(request, "account_recover", limit=10, window_seconds=300, user_id=uid)
     account = store.get_one("ws_accounts", {"uid": uid})
-    account = _purge_expired_deletions(uid, account)
+    account = enforce_account_lifecycle(uid, account)
     if not account or account.get("account_status") != "pending_deletion":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -492,9 +606,12 @@ async def api_export_data(
 ):
     uid = user["uid"]
     enforce_rate_limit(request, "account_export", limit=5, window_seconds=300, user_id=uid)
+    account = enforce_account_lifecycle(uid, store.get_one("ws_accounts", {"uid": uid}))
+    if not account or account.get("account_status") in ("purged", "expired"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account unavailable.")
     return {
         "exported_at": utc_now_iso(),
-        "account": store.get_one("ws_accounts", {"uid": uid}),
+        "account": account,
         "emergency_contacts": store.select("ws_emergency_contacts", {"uid": uid}),
         "safety_preferences": store.get_one("ws_safety_preferences", {"uid": uid}),
         "incidents": store.select("ws_incidents", {"uid": uid}),

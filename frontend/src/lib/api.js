@@ -1,6 +1,9 @@
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
-export async function apiRequest(path, { method = 'GET', body = null, token = null, headers = {} } = {}) {
+export async function apiRequest(
+  path,
+  { method = 'GET', body = null, token = null, headers = {}, credentials = 'same-origin' } = {}
+) {
   const reqHeaders = {
     'Content-Type': 'application/json',
     ...headers,
@@ -11,6 +14,7 @@ export async function apiRequest(path, { method = 'GET', body = null, token = nu
 
   const res = await fetch(`${API_BASE}${path}`, {
     method,
+    credentials,
     headers: reqHeaders,
     body: body ? JSON.stringify(body) : undefined,
   });

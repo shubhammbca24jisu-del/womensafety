@@ -18,8 +18,12 @@ CREATE TABLE IF NOT EXISTS ws_accounts (
     blood_group TEXT,
     emergency_notes TEXT,
     accessibility_needs TEXT,
+    account_tier TEXT NOT NULL DEFAULT 'permanent'
+        CHECK (account_tier IN ('permanent', 'trial_14d')),
+    trial_expires_at TIMESTAMPTZ,
+    upgraded_at TIMESTAMPTZ,
     account_status TEXT NOT NULL DEFAULT 'active'
-        CHECK (account_status IN ('active', 'pending_deletion', 'suspended', 'purged')),
+        CHECK (account_status IN ('active', 'pending_deletion', 'suspended', 'expired', 'purged')),
     deletion_requested_at TIMESTAMPTZ,
     deletion_scheduled_for TIMESTAMPTZ,
     profile_completed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -160,6 +164,25 @@ CREATE TABLE IF NOT EXISTS ws_admin_audit_logs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 11. Admin 2FA Credentials (service_role only; secrets AES-GCM encrypted)
+CREATE TABLE IF NOT EXISTS ws_admin_credentials (
+    uid TEXT PRIMARY KEY,
+    totp_secret_enc TEXT,
+    totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    last_totp_step BIGINT NOT NULL DEFAULT 0,
+    enrolled_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 12. Admin Revocable Sessions (service_role only; backed by HttpOnly cookies)
+CREATE TABLE IF NOT EXISTS ws_admin_sessions (
+    jti TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    revoked BOOLEAN NOT NULL DEFAULT FALSE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Enable Row Level Security on all tables
 ALTER TABLE ws_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ws_emergency_contacts ENABLE ROW LEVEL SECURITY;
@@ -171,12 +194,14 @@ ALTER TABLE ws_journeys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ws_reports ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ws_support_services ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ws_admin_audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ws_admin_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ws_admin_sessions ENABLE ROW LEVEL SECURITY;
 
 -- Strict RLS Policies (user owns their own UID; no anon access to private tables)
 CREATE POLICY "ws_accounts_self_select" ON ws_accounts
-    FOR SELECT USING (auth.uid()::text = uid AND account_status <> 'purged');
+    FOR SELECT USING (auth.uid()::text = uid AND account_status NOT IN ('purged', 'expired'));
 CREATE POLICY "ws_accounts_self_update" ON ws_accounts
-    FOR UPDATE USING (auth.uid()::text = uid AND account_status <> 'purged');
+    FOR UPDATE USING (auth.uid()::text = uid AND account_status NOT IN ('purged', 'expired'));
 
 CREATE POLICY "ws_contacts_owner" ON ws_emergency_contacts
     FOR ALL USING (auth.uid()::text = uid);
@@ -212,6 +237,10 @@ CREATE POLICY "ws_reports_owner" ON ws_reports
 CREATE POLICY "ws_support_services_public_verified" ON ws_support_services
     FOR SELECT USING (verification_status = 'verified');
 
--- Admin audit logs: no client/anon access at all (service_role only)
+-- Admin audit logs, credentials, and sessions: no client/anon access at all (service_role only)
 CREATE POLICY "ws_admin_audit_deny_all" ON ws_admin_audit_logs
+    FOR ALL USING (FALSE);
+CREATE POLICY "ws_admin_credentials_deny_all" ON ws_admin_credentials
+    FOR ALL USING (FALSE);
+CREATE POLICY "ws_admin_sessions_deny_all" ON ws_admin_sessions
     FOR ALL USING (FALSE);
